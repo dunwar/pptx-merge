@@ -16,8 +16,9 @@ There is no backend in this library. No fetch, no XHR, no upload path in the cod
 
 | File | What it does |
 |---|---|
-| `src/pptx-merge.ts` | Merge 2–20 .pptx decks into one file. Two modes: `preserve` (each deck keeps its own masters/layouts/theme — designs arrive exactly as authored) and `unify` (all slides restyle onto deck #1's design). |
+| `src/pptx-merge.ts` | Merge 2–20 .pptx decks into one file. Two modes: `preserve` (each deck keeps its own masters/layouts/theme — designs arrive exactly as authored) and `unify` (all slides restyle onto deck #1's design). Per-file page selection (`slidesPerFile`, 1-based; `[]` = none) prunes unselected base-deck slides out of the package, and `sections` writes one named PowerPoint section (`p14:sectionLst`) per contributing source file. `readSlideOutlines()` returns slide counts + titles for selection UIs; `parsePageRange("1-3,5")` parses range expressions. |
 | `src/pptx-compress.ts` | Shrink heavy decks by re-encoding oversized images (canvas downscale + JPEG re-quantize). Three presets: Light / Balanced / Maximum. Format-preserving: `.png` stays PNG, `.jpeg` stays JPEG, so `[Content_Types].xml` stays truthful. |
+| `test/merge-select.test.ts` | Selection & sections tests: 10+8 decks with 2 pages dropped each → exactly 14 slides, dropped parts excised, append order verified; section partition/escaping; range parser. |
 | `test/merge.test.mjs` | Self-contained structural test: generates fixtures with pptxgenjs, merges, then verifies every relationship target resolves, content types cover every part, and slide ids stay unique. |
 
 ## How the merger works

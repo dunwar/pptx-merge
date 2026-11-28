@@ -19,7 +19,9 @@
  * code runs in node for structural tests (scripts/test-merge.mjs).
  */
 
-import JSZip from 'jszip';
+// Type-only: the jszip runtime is imported lazily inside the engine entry
+// functions so crawlers never preload it (crawl-efficiency pass 2026-11-24).
+import type JSZipType from 'jszip';
 
 export type MergeMode = 'preserve' | 'unify';
 
@@ -35,6 +37,20 @@ export type MergeInput = {
   size: number;
   buffer: ArrayBuffer | Uint8Array | Buffer;
 };
+
+/**
+ * P1-1 (2026-11-28): per-file page selection. Entry i parallels files[i];
+ * null/undefined = keep every slide, otherwise a sorted list of 1-based
+ * slide numbers in that deck's own sldIdLst order.
+ */
+export type SlideSelection = Array<number[] | null>;
+
+/**
+ * P1-2 (2026-11-28): PowerPoint sections written into the merged package —
+ * one section per contributing source file, named from the UI (defaults to
+ * the file's base name). Entry i parallels files[i].
+ */
+export type MergeSections = Array<{ name: string } | undefined>;
 
 export type MergeResult = {
   blob: Blob | Buffer;
@@ -167,7 +183,7 @@ function cSldName(xml: string | null): string {
 
 type Package = {
   name: string;
-  zip: JSZip;
+  zip: JSZipType;
   index: Map<string, string>; // lowerPath → actual path
   presXml: string;
   presRelsXml: string;
@@ -191,7 +207,7 @@ function fail(code: MergeErrorCode, file?: string): never {
 }
 
 async function readTextAsync(
-  zip: JSZip,
+  zip: JSZipType,
   index: Map<string, string>,
   path: string
 ): Promise<string | null> {
@@ -201,7 +217,7 @@ async function readTextAsync(
   return entry.async('string');
 }
 
-async function parsePackage(name: string, zip: JSZip): Promise<Package> {
+async function parsePackage(name: string, zip: JSZipType): Promise<Package> {
   const index = new Map<string, string>();
   for (const p of Object.keys(zip.files)) {
     if (!zip.files[p].dir) index.set(p.toLowerCase(), p);
@@ -306,6 +322,10 @@ export async function mergePptxFiles(
     outputName?: string;
     /** Scale mismatched slides to the first file's canvas (P1-7). */
     scaleToFit?: boolean;
+    /** P1-1: 1-based slide numbers per file; null = all slides. */
+    slidesPerFile?: SlideSelection;
+    /** P1-2: one section per contributing file, names from the UI. */
+    sections?: MergeSections;
   } = {},
   onProgress?: MergeProgress
 ): Promise<MergeResult> {
@@ -319,7 +339,8 @@ export async function mergePptxFiles(
   if (total > MERGE_MAX_TOTAL_BYTES) fail('total_too_big');
 
   // ---- read + magic-byte checks ----
-  const zips: JSZip[] = [];
+  const { default: JSZip } = await import('jszip');
+  const zips: JSZipType[] = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     onProgress?.({
@@ -368,6 +389,101 @@ export async function mergePptxFiles(
   const baseZip = zips[0];
   const mode = opts.mode ?? 'preserve';
   const sizeMismatch = packs.some((p) => p.cx !== base.cx || p.cy !== base.cy);
+
+  // ---- P1-1: normalize per-file selections ----
+  // null/undefined entry = keep every slide; an ARRAY (even empty) is an
+  // explicit selection — [] deselects everything for that file.
+  const selectionOf = (i: number): number[] | null => {
+    const raw = opts.slidesPerFile?.[i];
+    if (raw === null || raw === undefined) return null;
+    const count = packs[i].slideTargets.length;
+    const set = new Set(
+      raw.filter((n) => Number.isInteger(n) && n >= 1 && n <= count)
+    );
+    if (set.size === 0 && raw.length > 0) return [];
+    return set.size === count ? null : [...set].sort((a, b) => a - b);
+  };
+
+  // ---- P1-1: base-file surgery — drop UNSELECTED slides of deck #1 ----
+  // Non-base decks are simply not copied; the base IS the output package,
+  // so its unselected slides (plus notes + rels + CT overrides) must be
+  // excised before anything is appended.
+  const sldIdsPerFile: number[][] = [];
+  let ctDirty = false;
+  {
+    const keep = selectionOf(0);
+    sldIdsPerFile[0] = [];
+    if (keep) {
+      const keepIdx = new Set(keep);
+      const doomedSlides: string[] = [];
+      const doomedParts = new Set<string>(); // lower paths
+      base.slideTargets.forEach((sp, idx) => {
+        if (keepIdx.has(idx + 1)) return;
+        doomedSlides.push(sp);
+        doomedParts.add(sp.toLowerCase());
+        doomedParts.add(relsPathOf(sp).toLowerCase());
+      });
+      for (const sp of doomedSlides) {
+        const relsXml = await readTextAsync(
+          baseZip,
+          base.index,
+          relsPathOf(sp)
+        );
+        if (!relsXml) continue;
+        for (const rel of parseRels(relsXml)) {
+          if (rel.external || !rel.type.endsWith('/notesSlide')) continue;
+          const notes = base.index.get(
+            resolveRel(dirOf(sp), rel.target).toLowerCase()
+          );
+          if (notes) {
+            doomedParts.add(notes.toLowerCase());
+            doomedParts.add(relsPathOf(notes).toLowerCase());
+          }
+        }
+      }
+      if (doomedParts.size) {
+        for (const lp of doomedParts) {
+          const actual = base.index.get(lp);
+          if (actual) baseZip.remove(actual);
+        }
+        const doomedLower = new Set(doomedSlides.map((s) => s.toLowerCase()));
+        const removedRids = new Set<string>();
+        base.presRelsXml = base.presRelsXml.replace(REL_TAG, (tag) => {
+          const id = attrOf(tag, 'Id');
+          const target = attrOf(tag, 'Target');
+          if (
+            !id ||
+            !target ||
+            attrOf(tag, 'TargetMode') === 'External' ||
+            !doomedLower.has(resolveRel('ppt', target).toLowerCase())
+          ) {
+            return tag;
+          }
+          removedRids.add(id);
+          return '';
+        });
+        base.presXml = base.presXml.replace(/<p:sldId\b[^>]*?\/?>/g, (tag) => {
+          const rid = attrOf(tag, 'r:id');
+          return rid && removedRids.has(rid) ? '' : tag;
+        });
+        base.ctXml = base.ctXml.replace(/<Override\b[^>]*?\/?>/g, (tag) => {
+          const pn = (attrOf(tag, 'PartName') ?? '')
+            .replace(/^\//, '')
+            .toLowerCase();
+          return pn && doomedParts.has(pn) ? '' : tag;
+        });
+        ctDirty = true;
+      }
+    }
+    const keptSldIds: number[] = [];
+    base.slideTargets = base.slideTargets.filter((_, idx) => {
+      const keepIt = !keep || new Set(keep).has(idx + 1);
+      if (keepIt) keptSldIds.push(base.sldIds[idx]);
+      return keepIt;
+    });
+    base.sldIds = keptSldIds;
+    sldIdsPerFile[0] = [...keptSldIds];
+  }
 
   // ---- content-type accumulators (seeded from base) ----
   const ctDefaults = new Map(base.ctDefaults);
@@ -441,11 +557,19 @@ export async function mergePptxFiles(
       total: packs.length - 1,
       detail: pack.name,
     });
+    sldIdsPerFile[fi] = [];
+
+    // P1-1: only the selected slides of this deck travel into the output.
+    const sel = selectionOf(fi);
+    const chosen = sel
+      ? sel.map((n) => pack.slideTargets[n - 1]).filter(Boolean)
+      : pack.slideTargets;
+    if (chosen.length === 0) continue; // contributes nothing at all
     const prefix = `f${fi}_`;
 
     // BFS over rels from slides (+ notes masters). Keyed by lower path.
     const rename = new Map<string, string>(); // lowerOld → new
-    const queue: string[] = [...pack.slideTargets, ...pack.notesMasterTargets];
+    const queue: string[] = [...chosen, ...pack.notesMasterTargets];
     const seen = new Set(queue.map((p) => p.toLowerCase()));
 
     while (queue.length) {
@@ -472,7 +596,7 @@ export async function mergePptxFiles(
     // Unify mode: per-slide layout choice (match by layout name).
     const unifyChoice = new Map<string, string>(); // slide lower → base layout path
     if (mode === 'unify' && fallbackLayout) {
-      for (const sp of pack.slideTargets) {
+      for (const sp of chosen) {
         const sRelsXml = await readTextAsync(
           pack.zip,
           pack.index,
@@ -589,14 +713,17 @@ export async function mergePptxFiles(
       }
     }
 
-    // Append slides in order.
-    for (const sp of pack.slideTargets) {
+    // Append slides in order (P1-5 per-file counts / P1-2 section ids ride
+    // along: every appended slide's presentation-level id is recorded for
+    // its source file's section).
+    for (const sp of chosen) {
       const np = rename.get(sp.toLowerCase());
       if (!np) continue;
       appendRels.push(
         `<Relationship Id="rId${nextRid}" Type="${REL_SLIDE}" Target="${relTarget('ppt', np)}"/>`
       );
       appendSldIds.push(`<p:sldId id="${nextSldId}" r:id="rId${nextRid}"/>`);
+      sldIdsPerFile[fi].push(nextSldId);
       nextRid++;
       nextSldId++;
     }
@@ -658,6 +785,55 @@ export async function mergePptxFiles(
       `${appendMasterIds.join('')}</p:sldMasterIdLst>`
     );
   }
+
+  // ---- P1-2: PowerPoint sections — one per contributing source file ----
+  // The merged deck is a new document: any section list inherited from the
+  // base deck is dropped (its slide ids no longer mean anything once the
+  // base's own slides may have been filtered), and a fresh list is written
+  // from the per-file slide ids we recorded. p14 is declared inline so the
+  // root element's namespaces stay untouched.
+  if (opts.sections) {
+    const sectionTags: string[] = [];
+    for (let fi = 0; fi < files.length; fi++) {
+      const ids = sldIdsPerFile[fi] ?? [];
+      if (ids.length === 0) continue;
+      const rawName =
+        opts.sections[fi]?.name ?? files[fi].name.replace(/\.pptx$/i, '');
+      const name = xmlEscape(rawName.slice(0, 120));
+      sectionTags.push(
+        `<p14:section name="${name}" id="{${uuid()}}"><p14:sldIdLst>${ids
+          .map((id) => `<p14:sldId id="${id}"/>`)
+          .join('')}</p14:sldIdLst></p14:section>`
+      );
+    }
+    if (sectionTags.length > 0) {
+      // Drop any pre-existing sectionLst ext (see note above).
+      finalPresXml = finalPresXml.replace(
+        /<p:ext\b[^>]*>\s*<p14:sectionLst[\s\S]*?<\/p14:sectionLst>\s*<\/p:ext>/,
+        ''
+      );
+      const ext =
+        `<p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}">` +
+        `<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">` +
+        `${sectionTags.join('')}</p14:sectionLst></p:ext>`;
+      const tail = finalPresXml.match(
+        /<\/p:extLst>(\s*<\/p:presentation>\s*)$/
+      );
+      if (tail) {
+        // A presentation-level extLst already exists — append our ext in it.
+        finalPresXml = finalPresXml.replace(
+          /<\/p:extLst>(\s*<\/p:presentation>\s*)$/,
+          `${ext}</p:extLst>$1`
+        );
+      } else {
+        finalPresXml = finalPresXml.replace(
+          /<\/p:presentation>\s*$/,
+          `<p:extLst>${ext}</p:extLst></p:presentation>`
+        );
+      }
+    }
+  }
+
   baseZip.file('ppt/presentation.xml', finalPresXml);
   baseZip.file(
     'ppt/_rels/presentation.xml.rels',
@@ -666,16 +842,14 @@ export async function mergePptxFiles(
       `${[...appendRels, ...(registerMasters ? masterRels : [])].join('')}</Relationships>`
     )
   );
-  if (ctAdditions.length) {
+  if (ctAdditions.length || ctDirty) {
     baseZip.file(
       '[Content_Types].xml',
       base.ctXml.replace('</Types>', `${ctAdditions.join('')}</Types>`)
     );
   }
 
-  const slideCount =
-    base.slideTargets.length +
-    packs.slice(1).reduce((n, p) => n + p.slideTargets.length, 0);
+  const slideCount = sldIdsPerFile.reduce((n, ids) => n + ids.length, 0);
 
   // ---- zero-silent-loss self-check (P1-5, benchmark Q1) ----
   // The two historical page-loss incidents (11-07, 11-11) were caught only
@@ -718,12 +892,10 @@ export async function mergePptxFiles(
     }
   }
 
-  const perFile = [
-    { name: files[0].name, slides: base.slideTargets.length },
-    ...packs
-      .slice(1)
-      .map((p) => ({ name: p.name, slides: p.slideTargets.length })),
-  ];
+  const perFile = files.map((f, i) => ({
+    name: f.name,
+    slides: sldIdsPerFile[i]?.length ?? 0,
+  }));
 
   // ---- package ----
   onProgress?.({ step: 'package', current: 0, total: 100 });
@@ -759,6 +931,122 @@ export async function mergePptxFiles(
 function relTypeShort(type: string): string {
   const i = type.lastIndexOf('/');
   return i < 0 ? type : type.slice(i + 1);
+}
+
+// ---------- P1-1 / P1-2 helpers ----------
+
+function uuid(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  if (c?.randomUUID) return c.randomUUID();
+  // Fallback for exotic runtimes (never hit in browser or node >= 19).
+  return (
+    '00000000-0000-4000-8000-' +
+    Math.random().toString(16).slice(2, 14).padEnd(12, '0')
+  );
+}
+
+function xmlEscape(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Parse a page-range expression like "1-3,5" against a deck of `max`
+ * slides. Returns the sorted unique page numbers, or null when the input
+ * is malformed / out of bounds (caller shows an error, applies nothing).
+ */
+export function parsePageRange(input: string, max: number): number[] | null {
+  const s = input.trim();
+  if (!s) return null;
+  const out = new Set<number>();
+  for (const chunk of s.split(',')) {
+    const c = chunk.trim();
+    if (!c) return null;
+    const m = c.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) return null;
+    const a = Number(m[1]);
+    const b = m[2] === undefined ? a : Number(m[2]);
+    if (!Number.isInteger(a) || !Number.isInteger(b)) return null;
+    if (a < 1 || b < 1 || a > max || b > max) return null;
+    if (a > b) return null;
+    for (let n = a; n <= b; n++) out.add(n);
+  }
+  return [...out].sort((x, y) => x - y);
+}
+
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_t, h) =>
+      String.fromCodePoint(parseInt(h, 16))
+    )
+    .replace(/&#(\d+);/g, (_t, d) => String.fromCodePoint(Number(d)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Best-effort visible title of a slide (title placeholder, else first text). */
+export function slideTitleFromXml(xml: string): string {
+  const spBlocks = xml.match(/<p:sp>[\s\S]*?<\/p:sp>/g) ?? [];
+  for (const blk of spBlocks) {
+    if (!/type="(title|ctrTitle)"/.test(blk)) continue;
+    const text = [...blk.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)]
+      .map((m) => m[1])
+      .join('')
+      .trim();
+    if (text) return decodeXmlEntities(text).slice(0, 90);
+  }
+  const first = xml.match(/<a:t>([\s\S]*?)<\/a:t>/);
+  return first ? decodeXmlEntities(first[1]).trim().slice(0, 90) : '';
+}
+
+export type SlideOutline = {
+  name: string;
+  cx: number;
+  cy: number;
+  pages: Array<{ n: number; title: string }>;
+};
+
+/**
+ * Read every input's slide count, canvas size and per-slide titles —
+ * powers the page-selection UI (P1-1) and replaces the separate
+ * readSlideSizes pass (one zip parse instead of two).
+ */
+export async function readSlideOutlines(
+  inputs: MergeInput[]
+): Promise<SlideOutline[]> {
+  const { default: JSZip } = await import('jszip');
+  const out: SlideOutline[] = [];
+  for (const f of inputs) {
+    const u8 =
+      f.buffer instanceof Uint8Array
+        ? f.buffer
+        : new Uint8Array(f.buffer as ArrayBuffer);
+    const pages: Array<{ n: number; title: string }> = [];
+    let cx = 0;
+    let cy = 0;
+    try {
+      const zip = await JSZip.loadAsync(u8);
+      const pack = await parsePackage(f.name, zip);
+      cx = pack.cx;
+      cy = pack.cy;
+      for (let i = 0; i < pack.slideTargets.length; i++) {
+        const xml = await readTextAsync(zip, pack.index, pack.slideTargets[i]);
+        pages.push({ n: i + 1, title: xml ? slideTitleFromXml(xml) : '' });
+      }
+    } catch {
+      // unreadable file: leave pages empty — the add-flow already
+      // rejected non-pptx; mergePptxFiles reports the real errors.
+    }
+    out.push({ name: f.name, cx, cy, pages });
+  }
+  return out;
 }
 
 /**
@@ -834,6 +1122,7 @@ export async function readSlideSizes(
   inputs: MergeInput[]
 ): Promise<Array<{ name: string; cx: number; cy: number }>> {
   const out: Array<{ name: string; cx: number; cy: number }> = [];
+  const { default: JSZip } = await import('jszip');
   for (const f of inputs) {
     const u8 =
       f.buffer instanceof Uint8Array
