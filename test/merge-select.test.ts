@@ -1,4 +1,4 @@
-/**
+﻿/**
  * P1-1 / P1-2 (advisor round 2026-11-28): merge page selection + sections.
  *
  * Fixtures are real pptxgenjs decks merged through the real engine; the
@@ -15,7 +15,7 @@ import {
   parsePageRange,
   slideTitleFromXml,
   type MergeInput,
-} from '../src/lib/pptx-merge';
+} from '../src/pptx-merge';
 
 async function makeDeck(
   name: string,
